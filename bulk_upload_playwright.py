@@ -4,7 +4,7 @@ import time
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
-__version__ = "1.2.0"
+__version__ = "1.5.3"
 
 BASE_URL = "https://pmtoolsdev.pertamina.com/planview"
 LOGIN_URL = f"{BASE_URL}/login/body.aspx?manual=y"
@@ -13,6 +13,10 @@ ADD_REQUEST_URL = f"{BASE_URL}/GeneralRequest/EditGeneralRequest.aspx?action=ADD
 EXCEL_INPUT = "data_request_bulk.xlsx"
 EXCEL_OUTPUT = "hasil_bulk_upload_request.xlsx"
 RECYCLE_PAGE_EVERY = 50  # Buka tab baru tiap 50 baris untuk mencegah memory leak browser
+
+# Isi nama fallback (mis. "Dimas Setiawan") jika ingin tetap lanjut saat nama PROD tidak ada di DEV.
+# Biarkan None jika ingin script melempar error (strict validation) saat nama tidak ditemukan.
+DEV_FALLBACK_PMO = None
 
 # Kamus alias untuk menoleransi variasi penulisan kode internal Planview
 VALUE_ALIASES = {
@@ -95,56 +99,171 @@ def check_planview_validation_error(page):
         raise ValueError(f"Validasi Planview menolak penyimpanan: {error_text}")
 
 
-def set_datapicker_field(page, hidden_name: str, value: str):
-    """Mengisi kontrol DataPicker Planview lewat _selectBox, menunggu hasil pencarian, dan mengklik item."""
-    value = value.strip()
-    if not value:
-        return
+def find_frame_by_url_part(dp_page, url_part: str):
+    """Mencari frame di dalam DataPicker.aspx berdasarkan potongan URL-nya."""
+    target = url_part.lower()
+    for frame in dp_page.frames:
+        if target in frame.url.lower():
+            return frame
+    return None
 
-    select_box = page.locator(f"#{hidden_name}_selectBox")
-    if select_box.count() == 0 or not select_box.is_visible():
-        return
 
-    # Bersihkan & ketik bertahap agar event onkeyup/oninput Planview DataPicker terpanggil alami
-    select_box.click()
-    select_box.fill("")
-    select_box.press_sequentially(value, delay=35)
-    page.wait_for_timeout(1200)
+def pick_row_in_renderer_frame(frame, target_name: str, auto_bookmark: bool = True) -> bool:
+    """Mencari baris yang cocok pada frame Directory/Bookmarks, klik bookmark (opsional), dan klik radio button."""
+    return frame.evaluate(
+        """({ targetText, doBookmark }) => {
+            const q = targetText.trim().toLowerCase();
+            const tokens = q.split(/\\s+/).filter(Boolean);
+            const rows = Array.from(document.querySelectorAll('table tr'));
 
-    # Cari item hasil pencarian yang muncul di layar yang mengandung nama target (case-insensitive)
-    clicked = page.evaluate(
-        """({ targetText, boxId }) => {
-            const q = targetText.toLowerCase();
-            // Cari kandidat item hasil autocomplete/DataPicker yang terlihat di layar
-            const candidates = Array.from(document.querySelectorAll(
-                '.ui-autocomplete li, .pvDataPickerMenu li, .pvDataPickerMenu tr, ' +
-                '[id*="DataPicker"] tr, [id*="autoComplete"] div, [id*="AutoComplete"] div, ' +
-                'div[style*="z-index"] tr, div[style*="z-index"] li, div[style*="z-index"] a'
-            ));
+            for (const row of rows) {
+                const radio = row.querySelector('input[type="radio"]');
+                if (!radio) continue;
 
-            for (const el of candidates) {
-                if (el.id === boxId || el.contains(document.getElementById(boxId))) continue;
-                if (el.offsetParent === null) continue;
-                const txt = (el.innerText || '').trim().toLowerCase();
-                if (txt.includes(q) && txt.length < 200) {
-                    el.click();
+                const txt = (row.innerText || '').trim().toLowerCase();
+                if (txt.includes(q) || tokens.every(tok => txt.includes(tok))) {
+                    if (doBookmark) {
+                        const bmEl = row.querySelector('a[onclick*="Bookmark"], span[onclick*="Bookmark"], img[src*="bookmark"], [class*="bookmark"]');
+                        if (bmEl) {
+                            const cls = (bmEl.className || '').toLowerCase();
+                            if (!cls.includes('selected')) {
+                                bmEl.click();
+                            }
+                        }
+                    }
+                    radio.click();
                     return true;
                 }
             }
             return false;
         }""",
-        {"targetText": value, "boxId": f"{hidden_name}_selectBox"},
+        {"targetText": target_name, "doBookmark": auto_bookmark},
     )
 
-    if not clicked:
-        # Fallback: tekan panah bawah + Enter untuk memilih sugesti pertama pada autocomplete standar
-        select_box.press("ArrowDown")
-        page.wait_for_timeout(200)
-        select_box.press("Enter")
-        page.wait_for_timeout(300)
-        select_box.press("Tab")
 
-    page.wait_for_timeout(500)
+def search_in_directory_pages(dp_page, target_name: str) -> bool:
+    """Melompat langsung lewat SetStartText(huruf_awal) di Directory, lalu menyisir Next (>) jika perlu."""
+    dp_page.evaluate("ChangeTab(0);")
+    dp_page.wait_for_timeout(800)
+
+    dir_frame = find_frame_by_url_part(dp_page, "renderer=directory")
+    if dir_frame is None:
+        return False
+
+    dir_frame.wait_for_load_state("load")
+
+    # 1. Gunakan fungsi resmi Planview SetStartText('W') untuk melompat langsung ke abjad huruf pertama
+    first_char = target_name.strip()[0].upper()
+    start_char = first_char if first_char.isalpha() else "0"
+    dir_frame.evaluate(f"if (typeof SetStartText === 'function') SetStartText('{start_char}');")
+    dp_page.wait_for_timeout(1200)
+    dir_frame.wait_for_load_state("load")
+
+    if pick_row_in_renderer_frame(dir_frame, target_name, auto_bookmark=True):
+        return True
+
+    # 2. Telusuri halaman berikutnya dari posisi abjad tersebut dengan tombol Next (>)
+    visited_signatures = set()
+    for _ in range(25):
+        page_sig = dir_frame.evaluate("() => (document.body ? document.body.innerText.slice(0, 300) : '')")
+        if page_sig in visited_signatures or "no items" in page_sig.lower():
+            break
+        visited_signatures.add(page_sig)
+
+        if pick_row_in_renderer_frame(dir_frame, target_name, auto_bookmark=True):
+            return True
+
+        next_btn = dir_frame.locator("input.nav.next, input[title='Next']").first
+        if next_btn.count() == 0 or next_btn.is_disabled():
+            break
+        next_btn.click()
+        dp_page.wait_for_timeout(1000)
+        dir_frame.wait_for_load_state("load")
+
+    # 3. Fallback terakhir: reset ke awal (<<) dan cek halaman 1 (jika format nama di Planview berbeda urutan)
+    first_btn = dir_frame.locator("input.nav.first, input[title='Start']").first
+    if first_btn.count() > 0 and not first_btn.is_disabled():
+        first_btn.click()
+        dp_page.wait_for_timeout(1000)
+        dir_frame.wait_for_load_state("load")
+        if pick_row_in_renderer_frame(dir_frame, target_name, auto_bookmark=True):
+            return True
+
+    return False
+
+
+def set_datapicker_field(page, context, hidden_name: str, value: str):
+    """Memilih user/item lewat DataPicker.aspx: cek Bookmarks -> Directory SetStartText & Next (>) -> Auto-Bookmark -> OK."""
+    value = value.strip()
+    if not value:
+        return
+
+    view_all_btn = page.locator(f"#{hidden_name}_linkviewAll")
+    hidden_input = page.locator(f"#{hidden_name}")
+
+    if view_all_btn.count() == 0 or not view_all_btn.is_visible():
+        return
+
+    with context.expect_page(timeout=15000) as popup_info:
+        view_all_btn.click()
+    dp_page = popup_info.value
+
+    try:
+        dp_page.wait_for_load_state("load")
+        dp_page.wait_for_timeout(700)
+
+        # Langkah 1: Cek Tab Bookmarks (ChangeTab(2)) terlebih dahulu agar instan (<0.5s)
+        dp_page.evaluate("ChangeTab(2);")
+        dp_page.wait_for_timeout(800)
+        bm_frame = find_frame_by_url_part(dp_page, "renderer=bookmarks")
+        picked = False
+        if bm_frame is not None:
+            bm_frame.wait_for_load_state("load")
+            picked = pick_row_in_renderer_frame(bm_frame, value, auto_bookmark=False)
+
+        # Langkah 2: Jika belum ada di Bookmarks, cari di Directory (SetStartText + Next '>') & auto-bookmark
+        if not picked:
+            picked = search_in_directory_pages(dp_page, value)
+
+        # Langkah 3: Jika tidak ditemukan di DEV dan DEV_FALLBACK_PMO diaktifkan, gunakan fallback
+        if not picked and DEV_FALLBACK_PMO:
+            print(f"   [INFO] '{value}' tidak ada di DEV, menggunakan fallback '{DEV_FALLBACK_PMO}'...")
+            dp_page.evaluate("ChangeTab(2);")
+            dp_page.wait_for_timeout(600)
+            bm_frame = find_frame_by_url_part(dp_page, "renderer=bookmarks")
+            if bm_frame is not None:
+                picked = pick_row_in_renderer_frame(bm_frame, DEV_FALLBACK_PMO, auto_bookmark=False)
+            if not picked:
+                picked = search_in_directory_pages(dp_page, DEV_FALLBACK_PMO)
+
+        if not picked:
+            raise ValueError(
+                f"Nama '{value}' tidak ditemukan di Bookmarks maupun seluruh halaman Directory DataPicker."
+            )
+
+        dp_page.wait_for_timeout(500)
+
+        # Klik tombol OK (#OK) untuk mengunci pilihan dan menutup popup
+        ok_btn = dp_page.locator("#OK")
+        ok_btn.wait_for(state="visible", timeout=5000)
+        if ok_btn.is_disabled():
+            raise RuntimeError(f"Tombol OK pada DataPicker tetap nonaktif setelah memilih '{value}'.")
+
+        ok_btn.click()
+        dp_page.wait_for_event("close", timeout=8000)
+
+    finally:
+        if not dp_page.is_closed():
+            dp_page.close()
+
+    page.wait_for_timeout(600)
+
+    # Verifikasi sebelum Save bahwa hidden input (#<hidden_name>) benar-benar terisi resource ID
+    resolved_id = hidden_input.input_value().strip() if hidden_input.count() > 0 else ""
+    if not resolved_id:
+        raise ValueError(
+            f"DataPicker '{hidden_name}' gagal mengikat '{value}' setelah popup OK diklik."
+        )
 
 
 def safe_fill(page, selector: str, value: str):
@@ -189,7 +308,6 @@ def safe_select(page, selector: str, value: str):
 
     if matched_value is not None:
         loc.select_option(value=matched_value)
-        # Eksekusi fungsi onchange bawaan Planview (eval() & PVCfg_MarkChange) secara eksplisit
         loc.evaluate(
             """el => {
                 el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -243,41 +361,30 @@ def click_planview_save(page):
 
 
 def verify_saved_attributes(page, row: pd.Series):
-    """Memastikan dropdown utama & DataPicker (IT PMO / Reviewer) benar-benar tersimpan setelah Save."""
-    dropdown_checks = [
-        ("Priority_Code", "select[name='PVCfg_S_Wbs25']"),
-        ("Urgency_Code", "select[name='PVCfg_S_WR31']"),
-        ("Value_Creation_Code", "select[name='PVCfg_S_WR32']"),
-        ("Ease_Implementation_Code", "select[name='PVCfg_S_WR33']"),
-    ]
-    for col, sel in dropdown_checks:
-        expected = row.get(col, "").strip()
-        if not expected:
-            continue
-        loc = page.locator(sel).first
-        if loc.count() > 0 and loc.is_visible():
-            current_val = loc.input_value().strip()
-            if not current_val:
-                raise RuntimeError(
-                    f"Data tidak tersimpan setelah Save! Field '{col}' ({sel}) kembali kosong."
-                )
+    """Memastikan tidak ada error pasca-Save dan memverifikasi field jika halaman masih menampilkan form."""
+    current_url = page.url.lower()
+    if "error" in current_url or "login/" in current_url:
+        raise RuntimeError(f"Halaman berpindah ke URL error/login setelah Save: {page.url}")
 
-    datapicker_checks = [
-        ("IT_PMO", "PVCfg_LR_2680"),
-        ("Request_Reviewer", "PVCfg_LR_2679"),
-    ]
-    for col, hidden_name in datapicker_checks:
-        expected = row.get(col, "").strip()
-        if not expected:
-            continue
-        hidden_input = page.locator(f"input[name='{hidden_name}']").first
-        select_box = page.locator(f"#{hidden_name}_selectBox").first
-        hidden_val = hidden_input.input_value().strip() if hidden_input.count() > 0 else ""
-        box_val = select_box.input_value().strip() if select_box.count() > 0 else ""
-        if not hidden_val and not box_val:
-            raise RuntimeError(
-                f"DataPicker '{col}' ({hidden_name}) tidak tersimpan setelah Save! Nilai '{expected}' gagal terpilih dari pencarian."
-            )
+    # Jika halaman masih berada di form Edit (LegacyConfiguredScreen), pastikan dropdown tidak ter-reset kosong
+    if "legacyconfiguredscreen.aspx" in current_url:
+        dropdown_checks = [
+            ("Priority_Code", "select[name='PVCfg_S_Wbs25']"),
+            ("Urgency_Code", "select[name='PVCfg_S_WR31']"),
+            ("Value_Creation_Code", "select[name='PVCfg_S_WR32']"),
+            ("Ease_Implementation_Code", "select[name='PVCfg_S_WR33']"),
+        ]
+        for col, sel in dropdown_checks:
+            expected = row.get(col, "").strip()
+            if not expected:
+                continue
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                current_val = loc.input_value().strip()
+                if not current_val:
+                    raise RuntimeError(
+                        f"Data tidak tersimpan setelah Save! Field '{col}' ({sel}) kembali kosong."
+                    )
 
 
 def run_bulk_playwright():
@@ -344,10 +451,10 @@ def run_bulk_playwright():
                 safe_fill(page, "input[name='PVCfg_F_pert_req_title']", req_title)
                 safe_fill(page, "input[name='PVCfg_F_pert_ext_reqid']", row.get("External_Request_ID", ""))
 
-                # Field DataPicker (IT PMO, Request Reviewer, Business Functions)
-                set_datapicker_field(page, "PVCfg_LR_2680", row.get("IT_PMO", ""))
-                set_datapicker_field(page, "PVCfg_LR_2679", row.get("Request_Reviewer", ""))
-                set_datapicker_field(page, "PVCfg_S_WR34", row.get("Business_Function_Code", ""))
+                # Field DataPickerPlus (IT PMO, Request Reviewer, Business Functions)
+                set_datapicker_field(page, context, "PVCfg_LR_2680", row.get("IT_PMO", ""))
+                set_datapicker_field(page, context, "PVCfg_LR_2679", row.get("Request_Reviewer", ""))
+                set_datapicker_field(page, context, "PVCfg_S_WR34", row.get("Business_Function_Code", ""))
 
                 # Field Teks & Dropdown Standar
                 safe_fill(page, "input[name='PVCfg_F_pert_pic_mgr']", row.get("PIC_Manager", ""))

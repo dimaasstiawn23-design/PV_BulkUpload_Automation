@@ -1,5 +1,15 @@
 ﻿# Changelog
 
+## [1.5.3] - 2026-12-03
+### Added
+- Otomatisasi penuh pemilihan `DataPickerPlus` (`IT_PMO`, `Request_Reviewer`, dan `Business_Function_Code`) melalui jendela popup resmi `DataPicker.aspx`.
+- Strategi pemilihan cepat 3 lapis: pengecekan instan pada tab **Bookmarks** (`ChangeTab(2)`), lompatan abjad menggunakan fungsi resmi Planview `SetStartText()` disertai auto-pagination (`Next >`) di tab **Directory** (`ChangeTab(0)`), serta fitur **auto-bookmark** untuk mempercepat baris-baris berikutnya.
+- Opsi konfigurasi `DEV_FALLBACK_PMO` untuk mendukung pengujian data PROD pada environment DEV.
+
+### Fixed
+- Mengatasi kegagalan pengikatan hidden input (`#PVCfg_LR_2680` & `#PVCfg_LR_2679`) yang sebelumnya menggunakan pencarian inline dengan menggantinya ke dialog resmi `DataPicker.aspx` + konfirmasi `#OK`.
+- Memperbaiki *false-negative* pada `verify_saved_attributes()` pasca-`Save` ketika Planview menutup layar edit (`back=close`) atau beralih ke tampilan *Read-Only Request View*.
+
 Seluruh perubahan penting pada project **Planview Portfolios — Bulk Request Uploader** didokumentasikan pada file ini mengikuti standar [Semantic Versioning](https://semver.org/).
 
 ---
