@@ -1,0 +1,7 @@
+﻿.venv/
+__pycache__/
+hasil_bulk_upload_request.xlsx
+hasil_bulk_backup_*.xlsx
+logs/
+error_row_*.png
+debug_*.html
