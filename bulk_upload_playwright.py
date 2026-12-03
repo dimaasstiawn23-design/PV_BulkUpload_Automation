@@ -4,7 +4,7 @@ import time
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 BASE_URL = "https://pmtoolsdev.pertamina.com/planview"
 LOGIN_URL = f"{BASE_URL}/login/body.aspx?manual=y"
@@ -96,22 +96,55 @@ def check_planview_validation_error(page):
 
 
 def set_datapicker_field(page, hidden_name: str, value: str):
-    """Mengisi kontrol DataPicker Planview lewat _selectBox yang terlihat di UI."""
+    """Mengisi kontrol DataPicker Planview lewat _selectBox, menunggu hasil pencarian, dan mengklik item."""
     value = value.strip()
     if not value:
         return
 
     select_box = page.locator(f"#{hidden_name}_selectBox")
-    if select_box.count() > 0 and select_box.is_visible():
-        select_box.fill(value)
-        page.wait_for_timeout(800)
+    if select_box.count() == 0 or not select_box.is_visible():
+        return
 
-        suggestion = page.locator(".ui-autocomplete li, .pvDataPickerMenu li, [id*='DataPicker'] tr").first
-        if suggestion.count() > 0 and suggestion.is_visible():
-            suggestion.click()
-        else:
-            select_box.press("Tab")
-        page.wait_for_timeout(350)
+    # Bersihkan & ketik bertahap agar event onkeyup/oninput Planview DataPicker terpanggil alami
+    select_box.click()
+    select_box.fill("")
+    select_box.press_sequentially(value, delay=35)
+    page.wait_for_timeout(1200)
+
+    # Cari item hasil pencarian yang muncul di layar yang mengandung nama target (case-insensitive)
+    clicked = page.evaluate(
+        """({ targetText, boxId }) => {
+            const q = targetText.toLowerCase();
+            // Cari kandidat item hasil autocomplete/DataPicker yang terlihat di layar
+            const candidates = Array.from(document.querySelectorAll(
+                '.ui-autocomplete li, .pvDataPickerMenu li, .pvDataPickerMenu tr, ' +
+                '[id*="DataPicker"] tr, [id*="autoComplete"] div, [id*="AutoComplete"] div, ' +
+                'div[style*="z-index"] tr, div[style*="z-index"] li, div[style*="z-index"] a'
+            ));
+
+            for (const el of candidates) {
+                if (el.id === boxId || el.contains(document.getElementById(boxId))) continue;
+                if (el.offsetParent === null) continue;
+                const txt = (el.innerText || '').trim().toLowerCase();
+                if (txt.includes(q) && txt.length < 200) {
+                    el.click();
+                    return true;
+                }
+            }
+            return false;
+        }""",
+        {"targetText": value, "boxId": f"{hidden_name}_selectBox"},
+    )
+
+    if not clicked:
+        # Fallback: tekan panah bawah + Enter untuk memilih sugesti pertama pada autocomplete standar
+        select_box.press("ArrowDown")
+        page.wait_for_timeout(200)
+        select_box.press("Enter")
+        page.wait_for_timeout(300)
+        select_box.press("Tab")
+
+    page.wait_for_timeout(500)
 
 
 def safe_fill(page, selector: str, value: str):
@@ -122,12 +155,16 @@ def safe_fill(page, selector: str, value: str):
     loc = page.locator(selector).first
     if loc.count() > 0 and loc.is_visible():
         loc.fill(value)
-        loc.dispatch_event("change")
-        loc.dispatch_event("blur")
+        loc.evaluate(
+            """el => {
+                if (typeof el.onchange === 'function') el.onchange();
+                if (typeof el.onblur === 'function') el.onblur();
+            }"""
+        )
 
 
 def safe_select(page, selector: str, value: str):
-    """Memilih opsi dropdown berdasarkan value, alias umum, ATAU teks label + picu onchange Planview."""
+    """Memilih opsi dropdown + memanggil el.onchange() asli Planview agar Request Score terhitung."""
     value = value.strip()
     if not value:
         return
@@ -152,10 +189,17 @@ def safe_select(page, selector: str, value: str):
 
     if matched_value is not None:
         loc.select_option(value=matched_value)
-        # Picu onchange & blur agar PVCfg_MarkChange dan kalkulasi skor otomatis Planview berjalan
-        loc.dispatch_event("change")
-        loc.dispatch_event("blur")
-        page.wait_for_timeout(250)
+        # Eksekusi fungsi onchange bawaan Planview (eval() & PVCfg_MarkChange) secara eksplisit
+        loc.evaluate(
+            """el => {
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                if (typeof el.onchange === 'function') {
+                    el.onchange();
+                }
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+            }"""
+        )
+        page.wait_for_timeout(350)
     else:
         available = loc.evaluate("el => Array.from(el.options).map(o => `${o.text.trim()} (${o.value})`)")
         raise ValueError(f"Opsi '{value}' tidak ada di {selector}. Pilihan tersedia: {available}")
@@ -181,10 +225,9 @@ def click_planview_save(page):
         if loc.count() > 0 and loc.is_visible():
             loc.click()
             page.wait_for_load_state("load")
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(1200)
             return
 
-    # Fallback jika tombol Save memakai fungsi JS global Planview
     saved_via_js = page.evaluate(
         """() => {
             if (typeof PVCfg_Save === 'function') { PVCfg_Save(); return true; }
@@ -194,20 +237,20 @@ def click_planview_save(page):
     )
     if saved_via_js:
         page.wait_for_load_state("load")
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(1200)
     else:
         raise RuntimeError("Tombol Save utama pada halaman Detail Attributes tidak ditemukan.")
 
 
 def verify_saved_attributes(page, row: pd.Series):
-    """Memastikan field utama benar-benar tersimpan setelah Save (tidak reset kosong)."""
-    checks = [
+    """Memastikan dropdown utama & DataPicker (IT PMO / Reviewer) benar-benar tersimpan setelah Save."""
+    dropdown_checks = [
         ("Priority_Code", "select[name='PVCfg_S_Wbs25']"),
         ("Urgency_Code", "select[name='PVCfg_S_WR31']"),
         ("Value_Creation_Code", "select[name='PVCfg_S_WR32']"),
         ("Ease_Implementation_Code", "select[name='PVCfg_S_WR33']"),
     ]
-    for col, sel in checks:
+    for col, sel in dropdown_checks:
         expected = row.get(col, "").strip()
         if not expected:
             continue
@@ -218,6 +261,23 @@ def verify_saved_attributes(page, row: pd.Series):
                 raise RuntimeError(
                     f"Data tidak tersimpan setelah Save! Field '{col}' ({sel}) kembali kosong."
                 )
+
+    datapicker_checks = [
+        ("IT_PMO", "PVCfg_LR_2680"),
+        ("Request_Reviewer", "PVCfg_LR_2679"),
+    ]
+    for col, hidden_name in datapicker_checks:
+        expected = row.get(col, "").strip()
+        if not expected:
+            continue
+        hidden_input = page.locator(f"input[name='{hidden_name}']").first
+        select_box = page.locator(f"#{hidden_name}_selectBox").first
+        hidden_val = hidden_input.input_value().strip() if hidden_input.count() > 0 else ""
+        box_val = select_box.input_value().strip() if select_box.count() > 0 else ""
+        if not hidden_val and not box_val:
+            raise RuntimeError(
+                f"DataPicker '{col}' ({hidden_name}) tidak tersimpan setelah Save! Nilai '{expected}' gagal terpilih dari pencarian."
+            )
 
 
 def run_bulk_playwright():

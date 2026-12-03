@@ -28,3 +28,14 @@ Seluruh perubahan penting pada project **Planview Portfolios — Bulk Request Up
 - Dukungan pengisian komponen *DataPicker* Planview (`IT PMO`, `Request Reviewer`, `Business Functions`) melalui `_selectBox`.
 - Penyimpanan progres secara inkremental per baris ke `hasil_bulk_upload_request.xlsx` disertai metrik durasi (`Duration_Sec`).
 - Manajemen memori browser (*page recycle* tiap 50 baris), deteksi otomatis *session expired*, serta penyimpanan tangkapan layar error per sesi di folder `logs/<timestamp>/`.
+
+---
+
+## [1.2.0] - 2026-12-03
+### Fixed & Improved
+1. **Perbaikan Pengikatan Kontrol DataPicker (IT PMO & Request Reviewer):**
+   - **Alasan:** Pengetikan instan (ill) pada kotak _selectBox tidak selalu memicu popup pencarian user Planview sehingga nilai tersembunyi (PVCfg_LR_2680 & PVCfg_LR_2679) kosong saat disimpan.
+   - **Fungsi:** Menggunakan pengetikan bertahap (press_sequentially), pencocokan dinamis item hasil pencarian di DOM, serta verifikasi pasca-simpan agar data *IT PMO* dan *Request Reviewer* dipastikan tersimpan.
+2. **Eksekusi Langsung Handler el.onchange() Planview:**
+   - **Alasan:** Kalkulasi otomatis *Request Score* dan *Request Rating* membutuhkan pemanggilan handler onchange bawaan Planview (eval() & PVCfg_MarkChange) secara eksplisit.
+   - **Fungsi:** Memanggil el.onchange() langsung setelah opsi dropdown dipilih sehingga *Request Score* dan *Request Rating* otomatis terhitung saat form disimpan.
