@@ -1,5 +1,7 @@
 ﻿.venv/
+.vscode/
 __pycache__/
+data_request_bulk.xlsx
 hasil_bulk_upload_request.xlsx
 hasil_bulk_backup_*.xlsx
 logs/
